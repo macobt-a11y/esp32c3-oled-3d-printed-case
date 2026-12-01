@@ -1,0 +1,222 @@
+#include <Arduino.h>
+#include <U8g2lib.h>
+#include <Wire.h>
+#include <math.h>
+
+// 0.42" OLED, 72x40 visible, SDA=5, SCL=6
+U8G2_SSD1306_72X40_ER_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE, 6, 5);
+
+#define BTN_PIN 9
+const int W = 72, H = 40;
+const int NUM_EFFECTS = 10;
+
+int effect = 0;
+uint32_t effectStart = 0;
+bool lastBtn = HIGH;
+uint32_t lastDebounce = 0;
+
+// ---------- state for effects ----------
+float bx, by, bvx, bvy;                 // bouncing ball
+float sx[25], sy[25], sz[25];           // starfield
+int rainY[12], rainSpeed[12];           // matrix rain
+
+void resetEffect() {
+  effectStart = millis();
+  bx = 20; by = 10; bvx = 1.3; bvy = 0.9;
+  for (int i = 0; i < 25; i++) {
+    sx[i] = random(-100, 100);
+    sy[i] = random(-100, 100);
+    sz[i] = random(10, 100);
+  }
+  for (int i = 0; i < 12; i++) {
+    rainY[i] = random(-40, 0);
+    rainSpeed[i] = random(1, 4);
+  }
+}
+
+// ---------- 1: scrolling text ----------
+void fxScrollText() {
+  u8g2.setFont(u8g2_font_helvB10_tf);
+  const char *txt = "ESP32-C3";
+  int tw = u8g2.getStrWidth(txt);
+  int x = W - (millis() / 25) % (W + tw);
+  u8g2.drawStr(x, 26, txt);
+}
+
+// ---------- 2: bouncing ball ----------
+void fxBounce() {
+  bx += bvx; by += bvy;
+  if (bx < 4 || bx > W - 5) bvx = -bvx;
+  if (by < 4 || by > H - 5) bvy = -bvy;
+  u8g2.drawDisc((int)bx, (int)by, 4);
+  u8g2.drawFrame(0, 0, W, H);
+}
+
+// ---------- 3: expanding circles ----------
+void fxCircles() {
+  int base = (millis() / 50) % 30;
+  for (int k = 0; k < 3; k++) {
+    int r = (base + k * 10) % 30;
+    if (r > 0) u8g2.drawCircle(W / 2, H / 2, r);
+  }
+}
+
+// ---------- 4: progress bar ----------
+void fxProgress() {
+  int p = (millis() / 40) % 101;
+  u8g2.drawFrame(4, 24, W - 8, 10);
+  u8g2.drawBox(6, 26, (W - 12) * p / 100, 6);
+  u8g2.setFont(u8g2_font_helvB10_tf);
+  char buf[8];
+  snprintf(buf, sizeof(buf), "%d%%", p);
+  u8g2.drawStr((W - u8g2.getStrWidth(buf)) / 2, 18, buf);
+}
+
+// ---------- 5: starfield ----------
+void fxStars() {
+  for (int i = 0; i < 25; i++) {
+    sz[i] -= 1.2;
+    if (sz[i] < 1) {
+      sx[i] = random(-100, 100);
+      sy[i] = random(-100, 100);
+      sz[i] = 100;
+    }
+    int px = W / 2 + (int)(sx[i] * 40 / sz[i]);
+    int py = H / 2 + (int)(sy[i] * 40 / sz[i]);
+    if (px >= 0 && px < W && py >= 0 && py < H) {
+      if (sz[i] < 35) u8g2.drawBox(px, py, 2, 2);
+      else u8g2.drawPixel(px, py);
+    }
+  }
+}
+
+// ---------- 6: sine wave ----------
+void fxSine() {
+  float t = millis() / 120.0;
+  int prevY = H / 2;
+  for (int x = 0; x < W; x++) {
+    int y = H / 2 + (int)(sin(x * 0.18 + t) * 12 * sin(t * 0.3 + 1.5));
+    if (x > 0) u8g2.drawLine(x - 1, prevY, x, y);
+    prevY = y;
+  }
+}
+
+// ---------- 7: matrix rain ----------
+void fxMatrix() {
+  u8g2.setFont(u8g2_font_4x6_tr);
+  for (int i = 0; i < 12; i++) {
+    rainY[i] += rainSpeed[i];
+    if (rainY[i] > H + 20) {
+      rainY[i] = random(-30, 0);
+      rainSpeed[i] = random(1, 4);
+    }
+    for (int j = 0; j < 4; j++) {
+      int y = rainY[i] - j * 7;
+      if (y > -6 && y < H + 6) {
+        char c = '0' + random(0, 10);
+        u8g2.drawGlyph(i * 6, y, c);
+      }
+    }
+  }
+}
+
+// ---------- 8: radar sweep ----------
+void fxRadar() {
+  int cx = W / 2, cy = H / 2, r = 18;
+  u8g2.drawCircle(cx, cy, r);
+  u8g2.drawCircle(cx, cy, r / 2);
+  float a = millis() / 300.0;
+  for (int k = 0; k < 6; k++) {
+    float aa = a - k * 0.12;
+    u8g2.drawLine(cx, cy, cx + cos(aa) * r, cy + sin(aa) * r);
+  }
+  u8g2.drawDisc(cx + cos(2.0) * 12, cy + sin(2.0) * 12, 1);
+}
+
+// ---------- 9: checkerboard flip ----------
+void fxChecker() {
+  int phase = (millis() / 350) % 2;
+  const int s = 8;
+  for (int y = 0; y < H; y += s)
+    for (int x = 0; x < W; x += s)
+      if ((((x / s) + (y / s)) % 2) == phase)
+        u8g2.drawBox(x, y, s, s);
+}
+
+// ---------- 10: rotating 3D cube ----------
+void fxCube() {
+  static const float v[8][3] = {
+    {-1,-1,-1},{1,-1,-1},{1,1,-1},{-1,1,-1},
+    {-1,-1, 1},{1,-1, 1},{1,1, 1},{-1,1, 1}};
+  static const uint8_t e[12][2] = {
+    {0,1},{1,2},{2,3},{3,0},{4,5},{5,6},{6,7},{7,4},
+    {0,4},{1,5},{2,6},{3,7}};
+  float ax = millis() / 600.0, ay = millis() / 450.0;
+  int px[8], py[8];
+  for (int i = 0; i < 8; i++) {
+    float x = v[i][0], y = v[i][1], z = v[i][2];
+    float y1 = y * cos(ax) - z * sin(ax);
+    float z1 = y * sin(ax) + z * cos(ax);
+    float x2 = x * cos(ay) + z1 * sin(ay);
+    float z2 = -x * sin(ay) + z1 * cos(ay);
+    float s = 40.0 / (4.0 + z2);          // perspective
+    px[i] = W / 2 + (int)(x2 * s * 0.6 * 1.6);
+    py[i] = H / 2 + (int)(y1 * s * 0.6 * 1.6);
+  }
+  for (int i = 0; i < 12; i++)
+    u8g2.drawLine(px[e[i][0]], py[e[i][0]], px[e[i][1]], py[e[i][1]]);
+}
+
+// ---------- effect index overlay (shown briefly after press) ----------
+void drawOverlay() {
+  if (millis() - effectStart < 900) {
+    char buf[8];
+    snprintf(buf, sizeof(buf), "%d/%d", effect + 1, NUM_EFFECTS);
+    u8g2.setFont(u8g2_font_4x6_tr);
+    int w = u8g2.getStrWidth(buf);
+    u8g2.setDrawColor(0);
+    u8g2.drawBox(0, 0, w + 3, 8);
+    u8g2.setDrawColor(1);
+    u8g2.drawStr(1, 7, buf);
+  }
+}
+
+void setup() {
+  pinMode(BTN_PIN, INPUT_PULLUP);
+  u8g2.begin();
+  u8g2.setContrast(255);
+  randomSeed(analogRead(0));
+  resetEffect();
+}
+
+void loop() {
+  // --- button with debounce ---
+  bool b = digitalRead(BTN_PIN);
+  if (b != lastBtn && millis() - lastDebounce > 40) {
+    lastDebounce = millis();
+    lastBtn = b;
+    if (b == LOW) {                       // pressed
+      effect = (effect + 1) % NUM_EFFECTS;
+      resetEffect();
+    }
+  }
+
+  // --- draw ---
+  u8g2.clearBuffer();
+  u8g2.setDrawColor(1);
+  switch (effect) {
+    case 0: fxScrollText(); break;
+    case 1: fxBounce();     break;
+    case 2: fxCircles();    break;
+    case 3: fxProgress();   break;
+    case 4: fxStars();      break;
+    case 5: fxSine();       break;
+    case 6: fxMatrix();     break;
+    case 7: fxRadar();      break;
+    case 8: fxChecker();    break;
+    case 9: fxCube();       break;
+  }
+  drawOverlay();
+  u8g2.sendBuffer();
+  delay(20);
+}

@@ -1,0 +1,234 @@
+// ESP32-C3 Super Mini + 0.42" OLED (72x40 visible) WiFi clock
+// BOOT button (GPIO9) switches between 3 clock animations.
+// Library needed: U8g2
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <time.h>
+#include <U8g2lib.h>
+#include <Wire.h>
+#include <math.h>
+
+// ================== USER SETTINGS ==================
+const char* WIFI_SSID = "YOUR_WIFI_NAME";
+const char* WIFI_PASS = "YOUR_WIFI_PASSWORD";
+
+// POSIX timezone string. Examples:
+//   North Macedonia / Central Europe: "CET-1CEST,M3.5.0,M10.5.0/3"
+//   UK:        "GMT0BST,M3.5.0/1,M10.5.0"
+//   US East:   "EST5EDT,M3.2.0,M11.1.0"
+//   UTC:       "UTC0"
+const char* TIMEZONE = "CET-1CEST,M3.5.0,M10.5.0/3";
+// ===================================================
+
+U8G2_SSD1306_72X40_ER_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE, 6, 5); // SCL=6, SDA=5
+
+#define BTN_PIN 9
+const int W = 72, H = 40;
+const int NUM_MODES = 3;
+
+int mode = 0;
+uint32_t modeStart = 0;
+bool lastBtn = HIGH;
+uint32_t lastDebounce = 0;
+
+const char* DAYS[]   = {"Sun","Mon","Tue","Wed","Thu","Fri","Sat"};
+const char* MONTHS[] = {"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
+
+// ---------- animation 1: digital + seconds bar + date ----------
+void fxDigital(const tm& t) {
+  char buf[8];
+  snprintf(buf, sizeof(buf), "%02d:%02d", t.tm_hour, t.tm_min);
+  u8g2.setFont(u8g2_font_logisoso16_tn);
+  int tw = u8g2.getStrWidth(buf);
+  int x = (W - tw) / 2;
+
+  // blinking colon: draw digits separately
+  char hh[3], mm[3];
+  snprintf(hh, sizeof(hh), "%02d", t.tm_hour);
+  snprintf(mm, sizeof(mm), "%02d", t.tm_min);
+  int hw = u8g2.getStrWidth(hh);
+  int cw = u8g2.getStrWidth(":");
+  u8g2.drawStr(x, 18, hh);
+  if (t.tm_sec % 2 == 0) u8g2.drawStr(x + hw, 18, ":");
+  u8g2.drawStr(x + hw + cw, 18, mm);
+
+  // seconds progress bar
+  u8g2.drawFrame(2, 23, W - 4, 5);
+  int fill = (W - 8) * t.tm_sec / 59;
+  u8g2.drawBox(4, 25, fill, 1);
+  u8g2.drawBox(4, 24, fill, 3);
+
+  // date
+  char d[16];
+  snprintf(d, sizeof(d), "%s %02d %s", DAYS[t.tm_wday], t.tm_mday, MONTHS[t.tm_mon]);
+  u8g2.setFont(u8g2_font_5x7_tr);
+  u8g2.drawStr((W - u8g2.getStrWidth(d)) / 2, 38, d);
+}
+
+// ---------- animation 2: analog clock ----------
+void hand(int cx, int cy, float angle, int len) {
+  u8g2.drawLine(cx, cy, cx + (int)roundf(cosf(angle) * len), cy + (int)roundf(sinf(angle) * len));
+}
+
+void fxAnalog(const tm& t) {
+  const int cx = W / 2, cy = H / 2, r = 19;
+  u8g2.drawCircle(cx, cy, r);
+
+  for (int i = 0; i < 12; i++) {
+    float a = i * M_PI / 6.0;
+    int len = (i % 3 == 0) ? 4 : 2;
+    int x1 = cx + (int)roundf(cosf(a) * (r - 1));
+    int y1 = cy + (int)roundf(sinf(a) * (r - 1));
+    int x2 = cx + (int)roundf(cosf(a) * (r - 1 - len));
+    int y2 = cy + (int)roundf(sinf(a) * (r - 1 - len));
+    u8g2.drawLine(x1, y1, x2, y2);
+  }
+
+  float sec = (t.tm_sec / 60.0f) * 2 * M_PI - M_PI_2;
+  float min = ((t.tm_min + t.tm_sec / 60.0f) / 60.0f) * 2 * M_PI - M_PI_2;
+  float hr  = (((t.tm_hour % 12) + t.tm_min / 60.0f) / 12.0f) * 2 * M_PI - M_PI_2;
+
+  hand(cx, cy, hr, 9);
+  hand(cx + 1, cy, hr, 9);          // thicker hour hand
+  hand(cx, cy, min, 14);
+  hand(cx, cy, sec, 16);
+  u8g2.drawDisc(cx, cy, 1);
+}
+
+// ---------- animation 3: rolling digits HH:MM:SS ----------
+char shownDigits[7] = "------";
+char oldDigits[7]   = "------";
+uint32_t digitStart[6] = {0};
+
+void fxRolling(const tm& t) {
+  char cur[7];
+  snprintf(cur, sizeof(cur), "%02d%02d%02d", t.tm_hour, t.tm_min, t.tm_sec);
+
+  u8g2.setFont(u8g2_font_helvB12_tn);
+  const int dw = u8g2.getStrWidth("0") + 1;
+  const int cw = u8g2.getStrWidth(":") + 1;
+  const int total = 6 * dw + 2 * cw;
+  int x = (W - total) / 2;
+  const int base = 20;               // text baseline
+  const int rowH = 15;               // scroll distance
+  const uint32_t ANIM = 260;
+
+  for (int i = 0; i < 6; i++) {
+    if (cur[i] != shownDigits[i]) {
+      oldDigits[i] = shownDigits[i];
+      shownDigits[i] = cur[i];
+      digitStart[i] = millis();
+    }
+    float p = (millis() - digitStart[i]) / (float)ANIM;
+    if (p > 1) p = 1;
+    p = 1 - (1 - p) * (1 - p);       // ease-out
+
+    u8g2.setClipWindow(x, base - 14, x + dw, base + 2);
+    char c[2] = {0, 0};
+    if (p < 1 && oldDigits[i] != '-') {
+      c[0] = oldDigits[i];
+      u8g2.drawStr(x, base - (int)(p * rowH), c);
+      c[0] = shownDigits[i];
+      u8g2.drawStr(x, base + rowH - (int)(p * rowH), c);
+    } else {
+      c[0] = shownDigits[i];
+      u8g2.drawStr(x, base, c);
+    }
+    u8g2.setMaxClipWindow();
+    x += dw;
+
+    if (i == 1 || i == 3) {          // colons
+      if (t.tm_sec % 2 == 0) u8g2.drawStr(x, base - 1, ":");
+      x += cw;
+    }
+  }
+
+  // bottom: date + dot ticker
+  char d[16];
+  snprintf(d, sizeof(d), "%s %02d.%02d", DAYS[t.tm_wday], t.tm_mday, t.tm_mon + 1);
+  u8g2.setFont(u8g2_font_5x7_tr);
+  u8g2.drawStr((W - u8g2.getStrWidth(d)) / 2, 33, d);
+
+  // small tick dots for the minute
+  for (int i = 0; i < 12; i++) {
+    int px = 6 + i * 5;
+    if (i <= t.tm_sec / 5) u8g2.drawBox(px, 37, 3, 2);
+    else u8g2.drawPixel(px + 1, 38);
+  }
+}
+
+// ---------- status screens ----------
+void drawConnecting(const char* line1, const char* line2) {
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_6x10_tr);
+  u8g2.drawStr((W - u8g2.getStrWidth(line1)) / 2, 16, line1);
+  u8g2.setFont(u8g2_font_5x7_tr);
+  u8g2.drawStr((W - u8g2.getStrWidth(line2)) / 2, 28, line2);
+  int dots = (millis() / 300) % 4;
+  for (int i = 0; i < dots; i++) u8g2.drawBox(26 + i * 6, 34, 3, 3);
+  u8g2.sendBuffer();
+}
+
+// ---------- mode number overlay after button press ----------
+void drawOverlay() {
+  if (millis() - modeStart < 800) {
+    char buf[8];
+    snprintf(buf, sizeof(buf), "%d/%d", mode + 1, NUM_MODES);
+    u8g2.setFont(u8g2_font_4x6_tr);
+    int w = u8g2.getStrWidth(buf);
+    u8g2.setDrawColor(0);
+    u8g2.drawBox(0, 0, w + 3, 8);
+    u8g2.setDrawColor(1);
+    u8g2.drawStr(1, 7, buf);
+  }
+}
+
+void setup() {
+  pinMode(BTN_PIN, INPUT_PULLUP);
+  u8g2.begin();
+  u8g2.setContrast(200);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  configTzTime(TIMEZONE, "pool.ntp.org", "time.google.com");
+  modeStart = millis();
+}
+
+void loop() {
+  // --- button ---
+  bool b = digitalRead(BTN_PIN);
+  if (b != lastBtn && millis() - lastDebounce > 40) {
+    lastDebounce = millis();
+    lastBtn = b;
+    if (b == LOW) {
+      mode = (mode + 1) % NUM_MODES;
+      modeStart = millis();
+    }
+  }
+
+  // --- wait for WiFi + NTP ---
+  tm t;
+  if (WiFi.status() != WL_CONNECTED) {
+    drawConnecting("WiFi", "connecting");
+    delay(30);
+    return;
+  }
+  if (!getLocalTime(&t, 0)) {
+    drawConnecting("NTP", "syncing time");
+    delay(30);
+    return;
+  }
+
+  // --- draw ---
+  u8g2.clearBuffer();
+  u8g2.setDrawColor(1);
+  switch (mode) {
+    case 0: fxDigital(t); break;
+    case 1: fxAnalog(t);  break;
+    case 2: fxRolling(t); break;
+  }
+  drawOverlay();
+  u8g2.sendBuffer();
+  delay(20);
+}
